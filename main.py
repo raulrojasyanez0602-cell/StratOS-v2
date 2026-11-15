@@ -181,6 +181,7 @@ def procesar_entrada(bot: dict, evaluacion: dict, posiciones: list, cfg: dict):
         tp_price=tp,
         sl_price=sl,
         bar_close_time=evaluacion["bar_close"],
+        estrategia=bot.get("strategy", bot["id"]),
     )
     return True
 
