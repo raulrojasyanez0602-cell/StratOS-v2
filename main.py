@@ -49,13 +49,48 @@ def to_iso(ts) -> str:
 # ============================================================================
 # FASE 1: CERRAR POSICIONES QUE TOCARON TP/SL
 # ============================================================================
+def _time_stop_bars_de(pos: dict):
+    """Lee time_stop_bars del trade o de la config del bot (config/bots.yaml)."""
+    propio = pos.get("time_stop_bars")
+    if propio is not None:
+        try:
+            return int(propio)
+        except (TypeError, ValueError):
+            return None
+
+    bot_id = pos.get("bot_id")
+    if not bot_id:
+        return None
+
+    try:
+        config = cargar_config()
+    except Exception as e:
+        log(f"  -> no se pudo leer config para {bot_id}: {e}")
+        return None
+
+    for bot in config.get("bots", []) or []:
+        if bot.get("id") != bot_id:
+            continue
+        valor = bot.get("time_stop_bars")
+        if valor is None:
+            return None
+        try:
+            return int(valor)
+        except (TypeError, ValueError):
+            log(f"  -> time_stop_bars invalido para {bot_id}: {valor}")
+            return None
+
+    return None
+
+
 def evaluar_salida(pos: dict) -> dict:
     """
     Descarga las velas cerradas desde la vela posterior a la entrada y
-    devuelve la primera salida por TP o SL.
+    devuelve la primera salida por TP, SL o TIME_STOP.
 
     La vela de entrada se excluye: se entra al cierre de esa vela, por lo
-    que su high/low son anteriores a la compra.
+    que su high/low son anteriores a la compra. Si se alcanza time_stop_bars
+    sin tocar TP ni SL, se cierra al close de esa vela.
     """
     lado = str(pos.get("accion") or pos.get("lado") or pos.get("tipo") or "").upper()
     if lado != "LONG":
@@ -90,13 +125,21 @@ def evaluar_salida(pos: dict) -> dict:
     if df is None or len(df) == 0:
         return None
 
-    for _, k in df.iterrows():
+    time_stop_bars = _time_stop_bars_de(pos)
+
+    for velas_pasadas, (_, k) in enumerate(df.iterrows(), start=1):
         high, low = float(k["high"]), float(k["low"])
 
         toco_tp = high >= tp
         toco_sl = low <= sl
 
         if not toco_tp and not toco_sl:
+            if time_stop_bars and time_stop_bars > 0 and velas_pasadas >= time_stop_bars:
+                return {
+                    "precio": float(k["close"]),
+                    "exec_type": "TIME_STOP",
+                    "vela": to_iso(k["timestamp"]),
+                }
             continue
 
         vela = to_iso(k["timestamp"])
