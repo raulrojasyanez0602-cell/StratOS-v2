@@ -16,9 +16,9 @@ from core.indicators import (
 # BOT 1: Bollinger Reversion SOL 1H
 # Entra LONG cuando:
 #   - close < banda inferior BB(20, 2.5)
-#   - RSI < 30
-#   - ADX < 20
-#   - ATR% rank > 0.70 (top 30% de volatilidad historica)
+#   - RSI < rsi_max (40)
+#   - ADX < adx_max (25)
+#   - ATR% rank > atr_pct_min_rank (0.50)
 # TP: banda media | SL: entry - ATR * 1.5
 # ============================================================================
 def preparar_bb(df: pd.DataFrame, params: dict) -> pd.DataFrame:

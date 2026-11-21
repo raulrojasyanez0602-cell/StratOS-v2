@@ -62,6 +62,96 @@ def descargar_klines(
         return None
 
 
+def _a_milisegundos(valor) -> int:
+    """Convierte datetime/ISO/ms a milisegundos UTC."""
+    if isinstance(valor, (int, float)):
+        return int(valor)
+
+    ts = pd.Timestamp(valor)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    else:
+        ts = ts.tz_convert("UTC")
+    return int(ts.timestamp() * 1000)
+
+
+def descargar_klines_rango(
+    symbol: str,
+    interval: str,
+    start_time,
+    end_time=None,
+    timeout: int = 20,
+) -> Optional[pd.DataFrame]:
+    """
+    Descarga todas las velas cerradas entre start_time y end_time.
+    Pagina de a 1000 velas y descarta la vela que aun esta en formacion.
+    """
+    if interval not in TF_MS:
+        raise ValueError(f"Timeframe no soportado: {interval}. Usar: {list(TF_MS.keys())}")
+
+    tf_ms = TF_MS[interval]
+    inicio = _a_milisegundos(start_time)
+    fin = _a_milisegundos(end_time) if end_time else int(
+        datetime.now(timezone.utc).timestamp() * 1000
+    )
+
+    todas = []
+    cursor = inicio
+
+    while cursor <= fin:
+        try:
+            params = {
+                "symbol": symbol,
+                "interval": interval,
+                "startTime": cursor,
+                "endTime": fin,
+                "limit": 1000,
+            }
+            r = requests.get(API_BASE, params=params, timeout=timeout)
+            r.raise_for_status()
+            data = r.json()
+
+            if not data:
+                break
+
+            todas.extend(data)
+            siguiente = int(data[-1][0]) + tf_ms
+            if siguiente <= cursor:
+                break
+            cursor = siguiente
+
+            if len(data) < 1000:
+                break
+
+            time.sleep(0.05)
+
+        except Exception as e:
+            print(f"[data_loader] Error rango {symbol} {interval}: {e}")
+            break
+
+    if not todas:
+        return None
+
+    df = pd.DataFrame(todas, columns=[
+        "timestamp", "open", "high", "low", "close", "volume",
+        "close_time", "qav", "trades", "tbb", "tbq", "ignore"
+    ])
+    df = df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
+    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = df[col].astype(float)
+
+    df = df.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
+
+    # Descartar cualquier vela que todavia no haya cerrado
+    ahora = pd.Timestamp.now(tz="UTC")
+    df = df[df["timestamp"] + pd.Timedelta(milliseconds=tf_ms) <= ahora]
+    df = df.reset_index(drop=True)
+
+    return df if len(df) else None
+
+
 def descargar_historico(
     symbol: str,
     interval: str,

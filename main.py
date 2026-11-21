@@ -1,20 +1,16 @@
-import os
 import sys
 import yaml
-import requests
+import pandas as pd
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 
-from core.data_loader import descargar_klines
-from core.strategies import preparar_df, detectar_senal, calcular_tp_sl
-from execution.webhook_sender import enviar_entrada, enviar_cierre
-
-
-# Cargar variables de entorno
+# Cargar .env antes de importar modulos que leen variables de entorno
 load_dotenv()
 
-RENDER_API_URL = os.getenv("RENDER_API_URL","https://stratos-web.onrender.com")
-CAPITAL_INICIAL = float(os.getenv("CAPITAL_INICIAL", "650.0"))
+from core.data_loader import TF_MS, descargar_klines, descargar_klines_rango
+from core.strategies import preparar_df, detectar_senal, calcular_tp_sl
+from execution import trade_store
+from execution.webhook_sender import enviar_entrada, enviar_cierre
 
 
 # ============================================================================
@@ -30,20 +26,17 @@ def cargar_config(path: str = "config/bots.yaml") -> dict:
         return yaml.safe_load(f)
 
 
-def api_get(action: str, extra: str = "") -> dict:
-    """GET al endpoint de Render para obtener posiciones abiertas."""
-    if not RENDER_API_URL:
-        return {"success": False, "error": "RENDER_API_URL no configurada"}
-    
-    # Aquí está el gran cambio: Le pedimos los datos a Render
-    url = f"{RENDER_API_URL}/api/posiciones_abiertas"
+def _parse_ts(valor):
+    """Convierte un timestamp ISO/fecha a pandas.Timestamp UTC."""
+    if not valor:
+        return None
     try:
-        r = requests.get(url, timeout=15)
-        if r.status_code == 200:
-            return r.json()
-    except Exception as e:
-        log(f"  [api_get {action}] error: {e}")
-    return {"success": False, "data": []}
+        ts = pd.Timestamp(valor)
+    except (ValueError, TypeError):
+        return None
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return ts.tz_convert("UTC")
 
 
 def to_iso(ts) -> str:
@@ -58,56 +51,92 @@ def to_iso(ts) -> str:
 # ============================================================================
 def evaluar_salida(pos: dict) -> dict:
     """
-    Descarga la ultima vela cerrada del timeframe de la posicion y evalua
-    si toco TP o SL.
+    Descarga las velas cerradas desde la vela posterior a la entrada y
+    devuelve la primera salida por TP o SL.
+
+    La vela de entrada se excluye: se entra al cierre de esa vela, por lo
+    que su high/low son anteriores a la compra.
     """
-    df = descargar_klines(pos["simbolo"], pos["timeframe"], limit=5)
-    if df is None or len(df) < 1:
-        return None
-
-    k = df.iloc[-1]
-    high, low = float(k["high"]), float(k["low"])
-
-    tp = float(pos["tp"]) if pos.get("tp") else None
-    sl = float(pos["sl"])
-    tipo = pos["tipo"]
-
-    if tipo != "LONG":
+    lado = str(pos.get("accion") or pos.get("lado") or pos.get("tipo") or "").upper()
+    if lado != "LONG":
         # Solo operamos LONG por ahora
         return None
 
-    # Detectar si tocaron ambos en la misma vela
-    toco_tp = tp is not None and high >= tp
-    toco_sl = low <= sl
+    tp_raw = pos.get("tp", pos.get("tp_price"))
+    sl_raw = pos.get("sl", pos.get("sl_price"))
+    if tp_raw is None or sl_raw is None:
+        log(f"  -> {pos.get('id')} sin TP/SL definidos, no se puede evaluar")
+        return None
 
-    if toco_tp and toco_sl:
-        # Vela alcista -> low vino primero (SL primero, proxy conservador)
-        vela_alcista = float(k["close"]) > float(k["open"])
-        if vela_alcista:
-            return {"precio": sl, "exec_type": "AMBIGUOUS_SL"}
-        else:
-            return {"precio": tp, "exec_type": "AMBIGUOUS_TP"}
+    tp, sl = float(tp_raw), float(sl_raw)
+    timeframe = pos.get("timeframe")
+    tf_ms = TF_MS.get(timeframe)
+    if tf_ms is None:
+        log(f"  -> {pos.get('id')} timeframe invalido: {timeframe}")
+        return None
 
-    if toco_tp:
-        return {"precio": tp, "exec_type": "INTRA_CANDLE_TP"}
-    if toco_sl:
-        return {"precio": sl, "exec_type": "INTRA_CANDLE_SL"}
+    entrada_ts = None
+    for clave in ("bar_close_time", "timestamp", "fecha"):
+        entrada_ts = _parse_ts(pos.get(clave))
+        if entrada_ts is not None:
+            break
+    if entrada_ts is None:
+        log(f"  -> {pos.get('id')} sin timestamp de entrada valido")
+        return None
+
+    # Primera vela evaluable = vela de entrada + 1 timeframe
+    desde = entrada_ts + pd.Timedelta(milliseconds=tf_ms)
+    df = descargar_klines_rango(pos["simbolo"], timeframe, desde)
+    if df is None or len(df) == 0:
+        return None
+
+    for _, k in df.iterrows():
+        high, low = float(k["high"]), float(k["low"])
+
+        toco_tp = high >= tp
+        toco_sl = low <= sl
+
+        if not toco_tp and not toco_sl:
+            continue
+
+        vela = to_iso(k["timestamp"])
+
+        if toco_tp and toco_sl:
+            # Sin datos intravela no se puede saber el orden exacto.
+            # Proxy conservador: vela alcista -> low primero (SL).
+            vela_alcista = float(k["close"]) > float(k["open"])
+            if vela_alcista:
+                return {"precio": sl, "exec_type": "AMBIGUOUS_SL", "vela": vela}
+            return {"precio": tp, "exec_type": "AMBIGUOUS_TP", "vela": vela}
+
+        if toco_tp:
+            return {"precio": tp, "exec_type": "INTRA_CANDLE_TP", "vela": vela}
+        return {"precio": sl, "exec_type": "INTRA_CANDLE_SL", "vela": vela}
 
     return None
 
 
-def cerrar_posiciones_abiertas(posiciones: list) -> int:
-    """Cierra las posiciones que tocaron TP/SL. Devuelve cuantas cerro."""
+def cerrar_posiciones_abiertas() -> int:
+    """Lee trades.json y cierra las posiciones ABIERTO que tocaron TP/SL."""
+    posiciones = trade_store.obtener_posiciones_abiertas()
     cerradas = 0
+
     for pos in posiciones:
+        trade_id = pos.get("id") or pos.get("trade_id")
+        if not trade_id:
+            log("  -> posicion sin id, se omite")
+            continue
+
         salida = evaluar_salida(pos)
         if salida:
-            log(f"  -> {pos['trade_id']} ({pos['simbolo']}) toco "
-                f"{salida['exec_type']} @ {salida['precio']}")
-            enviar_cierre(pos["trade_id"], salida["precio"], salida["exec_type"])
+            log(f"  -> {trade_id} ({pos.get('simbolo')}) toco "
+                f"{salida['exec_type']} @ {salida['precio']} "
+                f"(vela {salida.get('vela')})")
+            enviar_cierre(trade_id, salida["precio"], salida["exec_type"])
             cerradas += 1
         else:
-            log(f"  -> {pos['trade_id']} ({pos['simbolo']}) sigue abierta")
+            log(f"  -> {trade_id} ({pos.get('simbolo')}) sigue abierta")
+
     return cerradas
 
 
@@ -119,14 +148,29 @@ def pasa_caps(posiciones_abiertas: list, symbol: str, cfg: dict) -> tuple[bool, 
     cap_global = cfg.get("cap_global", 3)
     cap_simbolo = cfg.get("cap_por_simbolo", 1)
 
-    if len(posiciones_abiertas) >= cap_global:
+    abiertas = [
+        p for p in posiciones_abiertas
+        if str(p.get("estado", "ABIERTO")).upper() == "ABIERTO"
+    ]
+
+    if len(abiertas) >= cap_global:
         return False, "cap_global"
 
-    mismo_simbolo = sum(1 for p in posiciones_abiertas if p["simbolo"] == symbol)
+    mismo_simbolo = sum(1 for p in abiertas if p.get("simbolo") == symbol)
     if mismo_simbolo >= cap_simbolo:
         return False, "cap_simbolo"
 
     return True, ""
+
+
+def bot_tiene_posicion_abierta(posiciones: list, bot_id: str, symbol: str) -> bool:
+    """True si ese bot ya tiene un trade ABIERTO en ese simbolo."""
+    return any(
+        str(p.get("estado", "ABIERTO")).upper() == "ABIERTO"
+        and p.get("bot_id") == bot_id
+        and p.get("simbolo") == symbol
+        for p in posiciones
+    )
 
 
 def evaluar_bot(bot: dict) -> dict:
@@ -156,23 +200,23 @@ def procesar_entrada(bot: dict, evaluacion: dict, posiciones: list, cfg: dict):
     precio = evaluacion["precio"]
 
     if signal == "HOLD":
-        return False
+        return None
 
     # Verificar caps
     ok, razon = pasa_caps(posiciones, bot["symbol"], cfg)
     if not ok:
         log(f"    bloqueado por {razon}")
-        return False
+        return None
 
     # Calcular TP/SL
     tp, sl = calcular_tp_sl(bot, evaluacion["df"], precio)
-    if sl is None:
-        log(f"    no se pudo calcular SL (falta ATR)")
-        return False
+    if tp is None or sl is None:
+        log("    no se pudo calcular TP/SL (ATR insuficiente o TP invalido)")
+        return None
 
-    # Enviar al Sheet
+    # Registrar en trades.json
     log(f"    ENTRANDO LONG @ {precio:.4f} | TP {tp} | SL {sl:.4f}")
-    enviar_entrada(
+    nuevo_trade = enviar_entrada(
         bot_id=bot["id"],
         symbol=bot["symbol"],
         timeframe=bot["timeframe"],
@@ -183,7 +227,7 @@ def procesar_entrada(bot: dict, evaluacion: dict, posiciones: list, cfg: dict):
         bar_close_time=evaluacion["bar_close"],
         estrategia=bot.get("strategy", bot["id"]),
     )
-    return True
+    return nuevo_trade
 
 
 # ============================================================================
@@ -206,21 +250,19 @@ def run_stratOS():
     log(f"  Config cargada: {len(bots)} bots")
 
     # ========================================================================
-    # FASE 1: Cerrar posiciones que tocaron TP/SL
+    # FASE 1: Cerrar posiciones que tocaron TP/SL (fuente: trades.json)
     # ========================================================================
     log("")
     log("[FASE 1] Revisando salidas...")
-    r = api_get("open")
-    posiciones = r.get("data", [])
-    log(f"  Posiciones abiertas: {len(posiciones)}")
+    posiciones = trade_store.obtener_posiciones_abiertas()
+    log(f"  Posiciones abiertas en trades.json: {len(posiciones)}")
 
     if posiciones:
-        cerradas = cerrar_posiciones_abiertas(posiciones)
+        cerradas = cerrar_posiciones_abiertas()
         log(f"  Cerradas: {cerradas}")
 
         # Releer posiciones (por si algunas se cerraron)
-        r = api_get("open")
-        posiciones = r.get("data", [])
+        posiciones = trade_store.obtener_posiciones_abiertas()
 
     # ========================================================================
     # FASE 2: Evaluar nuevas entradas
@@ -234,6 +276,11 @@ def run_stratOS():
             log(f"  {bot['id']}: disabled")
             continue
 
+        # No abrir otra posicion si este bot ya tiene una ABIERTA en el simbolo
+        if bot_tiene_posicion_abierta(posiciones, bot["id"], bot["symbol"]):
+            log(f"  {bot['id']}: ya tiene posicion ABIERTA en {bot['symbol']}, se omite")
+            continue
+
         log(f"  {bot['id']} ({bot['symbol']} {bot['timeframe']}):")
 
         evaluacion = evaluar_bot(bot)
@@ -245,15 +292,11 @@ def run_stratOS():
         log(f"    {signal} @ {precio:.4f}")
 
         if signal == "LONG":
-            if procesar_entrada(bot, evaluacion, posiciones, cfg_webhook):
+            nuevo_trade = procesar_entrada(bot, evaluacion, posiciones, cfg_webhook)
+            if nuevo_trade:
                 entradas_nuevas += 1
-                # Agregar a lista local para que el siguiente bot respete el cap
-                posiciones.append({
-                    "trade_id": f"{bot['id']}-pending",
-                    "simbolo": bot["symbol"],
-                    "tipo": "LONG",
-                    "timeframe": bot["timeframe"],
-                })
+                # Agregar la posicion real para que el siguiente bot respete los caps
+                posiciones.append(nuevo_trade)
 
     # ========================================================================
     # RESUMEN

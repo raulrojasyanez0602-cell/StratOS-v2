@@ -1,14 +1,15 @@
 # ============================================================================
 # webhook_sender.py — Registro de entradas/cierres en trades.json
 # ============================================================================
+import os
 from datetime import datetime, timezone
 
 from execution import trade_store
 
 JSON_FILE = trade_store.TRADES_FILE
-CAPITAL_INICIAL = 650.0
-COMISION_PCT = 0.0018
-NOCIONAL_PCT = 0.30
+CAPITAL_INICIAL = float(os.getenv("CAPITAL_INICIAL", "650.0"))
+COMISION_PCT = float(os.getenv("COMISION_PCT", "0.0018"))
+NOCIONAL_PCT = float(os.getenv("NOCIONAL_PCT", "0.30"))
 
 
 def _leer_json():
@@ -35,7 +36,10 @@ def enviar_entrada(
     trades = _leer_json()
 
     # 1. Calculamos el PnL acumulado y el balance actual
-    pnl_acum = sum(t.get("pnl_neto", 0.0) for t in trades if t.get("estado") == "CERRADO")
+    pnl_acum = sum(
+        t.get("pnl_neto", 0.0) for t in trades
+        if str(t.get("estado", "")).upper() == "CERRADO"
+    )
     balance_actual = CAPITAL_INICIAL + pnl_acum
 
     # 2. Calculamos el nocional dinamico (30% del balance actual)

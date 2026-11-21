@@ -31,6 +31,14 @@ def cargar_trades(path: str = TRADES_FILE) -> list:
     return trades if isinstance(trades, list) else []
 
 
+def obtener_posiciones_abiertas() -> list:
+    """Devuelve solo los trades cuyo estado sea ABIERTO."""
+    return [
+        t for t in cargar_trades()
+        if str(t.get("estado", "")).upper() == "ABIERTO"
+    ]
+
+
 def guardar_trades(trades: list, path: str = TRADES_FILE) -> None:
     """Guarda la lista con json.dump(indent=4) usando escritura atomica."""
     directorio = os.path.dirname(os.path.abspath(path))
@@ -138,7 +146,7 @@ def registrar_trade(
 
 def buscar_trade(trades: list, trade_id: str) -> Optional[dict]:
     """Busca por ID exacto. Si no aparece, intenta emparejar un trade abierto
-    del mismo bot (util cuando Render y el JSON generan IDs distintos)."""
+    del mismo bot (compatibilidad con IDs historicos)."""
     for t in trades:
         if str(t.get("id")) == str(trade_id):
             return t
@@ -150,7 +158,7 @@ def buscar_trade(trades: list, trade_id: str) -> Optional[dict]:
     if len(abiertos) == 1:
         return abiertos[0]
 
-    # Los IDs de Render son "{bot_id}-{timestamp_ms}"
+    # IDs historicos con formato "{bot_id}-{timestamp_ms}"
     prefijo = str(trade_id).rsplit("-", 1)[0] if "-" in str(trade_id) else str(trade_id)
     candidatos = [t for t in abiertos if str(t.get("bot_id")) == prefijo]
     return candidatos[-1] if len(candidatos) == 1 else None

@@ -25,15 +25,15 @@ bots:
     bb_length: 20
     bb_std: 2.5
     rsi_length: 14
-    rsi_max: 30
+    rsi_max: 40
     adx_length: 14
-    adx_max: 20
+    adx_max: 25
     atr_length: 14
     sl_atr_mult: 1.5
     time_stop_bars: 48
     tp_target: BB_MIDDLE
     atr_pct_lookback: 720
-    atr_pct_min_rank: 0.70
+    atr_pct_min_rank: 0.50
 
   # ---------------------------------------------------------------------------
   # Bot 2 — Donchian Breakout ETH 4H
@@ -68,15 +68,15 @@ bots:
     bb_length: 20
     bb_std: 2.5
     rsi_length: 14
-    rsi_max: 30
+    rsi_max: 40
     adx_length: 14
-    adx_max: 20
+    adx_max: 25
     atr_length: 14
     sl_atr_mult: 1.5
     time_stop_bars: 48
     tp_target: BB_MIDDLE
     atr_pct_lookback: 720
-    atr_pct_min_rank: 0.70
+    atr_pct_min_rank: 0.50
 
   # ---------------------------------------------------------------------------
   # Bot 4 — Bollinger Reversion LINK 1H (EN EVALUACION)
@@ -92,12 +92,12 @@ bots:
     bb_length: 20
     bb_std: 2.5
     rsi_length: 14
-    rsi_max: 30
+    rsi_max: 40
     adx_length: 14
-    adx_max: 20
+    adx_max: 25
     atr_length: 14
     sl_atr_mult: 1.5
     time_stop_bars: 48
     tp_target: BB_MIDDLE
     atr_pct_lookback: 720
-    atr_pct_min_rank: 0.70
+    atr_pct_min_rank: 0.50
